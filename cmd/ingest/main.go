@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"os"
 
@@ -17,6 +18,7 @@ func main() {
 
 	url := flag.String("url", "", "URL страницы для инжеста")
 	file := flag.String("file", "", "путь к локальному файлу для инжеста")
+	depth := flag.Int("depth", 1, "глубина обхода сайта")
 	flag.Parse()
 
 	cl := openrouter.New(cfg.OpenRouterKey, cfg.HTTPReferer, cfg.XTitle)
@@ -26,16 +28,21 @@ func main() {
 	if *url == "" && *file == "" {
 		log.Fatal("нужно указать --url или --file")
 	}
+
 	if *url != "" {
-		if err := rag.IngestURL(ctx, cl, cfg.EmbeddingModel, *url, store); err != nil {
+		fmt.Println(cfg.EmbeddingModel)
+		if err := rag.IngestURL(ctx, cl, cfg.EmbeddingModel, *url, store, *depth); err != nil {
 			log.Fatal(err)
 		}
 		log.Println("OK: инжест URL завершён")
 		return
 	}
+
 	if *file != "" {
 		f, err := os.Open(*file)
-		if err != nil { log.Fatal(err) }
+		if err != nil {
+			log.Fatal(err)
+		}
 		defer f.Close()
 		if err := rag.IngestReader(ctx, cl, cfg.EmbeddingModel, f, *file, store); err != nil {
 			log.Fatal(err)

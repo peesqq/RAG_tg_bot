@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -29,7 +30,6 @@ func NewStore(path string) *Store {
 func (s *Store) Load() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	b, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -39,7 +39,6 @@ func (s *Store) Load() error {
 		return err
 	}
 
-	// Универсальный парсер
 	var wrapper struct {
 		Data []Chunk `json:"data"`
 	}
@@ -47,8 +46,6 @@ func (s *Store) Load() error {
 		s.Data = wrapper.Data
 		return nil
 	}
-
-	// fallback — если вдруг файл просто массив
 	return json.Unmarshal(b, &s.Data)
 }
 
@@ -89,14 +86,13 @@ func cosine(a, b []float32) float32 {
 	return float32(dot / (math.Sqrt(na) * math.Sqrt(nb)))
 }
 
-func (s *Store) TopK(query []float32, k int) []Scored {
+func (s *Store) TopK(query []float32, k int, question string) []Scored {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	res := make([]Scored, 0, len(s.Data))
 	for _, c := range s.Data {
 		res = append(res, Scored{Chunk: c, Score: cosine(query, c.Vector)})
 	}
-	// partial selection sort is fine for MVP
 	if k > len(res) {
 		k = len(res)
 	}
@@ -109,5 +105,25 @@ func (s *Store) TopK(query []float32, k int) []Scored {
 		}
 		res[i], res[max] = res[max], res[i]
 	}
-	return res[:k]
+
+	top := res[:k]
+
+	// --- fallback по ключевым словам ---
+	lowers := strings.ToLower(question)
+	found := false
+	for _, c := range top {
+		if strings.Contains(strings.ToLower(c.Text), lowers) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		for _, c := range s.Data {
+			if strings.Contains(strings.ToLower(c.Text), lowers) {
+				top = append([]Scored{{Chunk: c, Score: 1.0}}, top...)
+				break
+			}
+		}
+	}
+	return top
 }
