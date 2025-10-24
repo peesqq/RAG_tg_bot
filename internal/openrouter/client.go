@@ -29,22 +29,25 @@ func New(key, ref, title string) *Client {
 	}
 }
 
-// ---------------- Embeddings ----------------
+// ---------- Embeddings (локально через Ollama) ----------
 
-type EmbeddingsRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
+func (c *Client) WarmupOllama(ctx context.Context, model string) {
+	reqBody := map[string]any{
+		"model":    model,
+		"input":    []string{"warmup"},
+		"truncate": true,
+	}
+	b, _ := json.Marshal(reqBody)
+
+	req, _ := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:11434/api/embed", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+
+	// намеренно игнорируем ошибку и ответ
+	c.HTTP.Do(req)
 }
 
-type EmbeddingsResponse struct {
-	Data []struct {
-		Embedding []float32 `json:"embedding"`
-	} `json:"data"`
-}
-
-// Делает embedding через OpenRouter (OpenAI совместимый API)
 func (c *Client) Embeddings(ctx context.Context, model string, inputs []string) ([][]float32, error) {
-	url := "http://localhost:11434/api/embed"
+	url := "http://127.0.0.1:11434/api/embed"
 
 	reqBody := map[string]any{
 		"model":    model,
@@ -76,7 +79,7 @@ func (c *Client) Embeddings(ctx context.Context, model string, inputs []string) 
 	return out.Embeddings, nil
 }
 
-// ---------------- Chat ----------------
+// ---------- Chat (через OpenRouter) ----------
 
 type ChatMessage struct {
 	Role    string `json:"role"`
@@ -101,6 +104,7 @@ func (c *Client) Chat(ctx context.Context, model string, messages []ChatMessage,
 		Messages:    messages,
 		Temperature: temperature,
 	})
+
 	req, _ := http.NewRequestWithContext(ctx, "POST", baseURL+"/chat/completions", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.Key)
