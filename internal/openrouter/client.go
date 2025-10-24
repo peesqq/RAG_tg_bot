@@ -29,13 +29,11 @@ func New(key, ref, title string) *Client {
 	}
 }
 
+// ---------------- Embeddings ----------------
+
 type EmbeddingsRequest struct {
 	Model string   `json:"model"`
 	Input []string `json:"input"`
-}
-
-type Embedding struct {
-	Embedding []float32 `json:"embedding"`
 }
 
 type EmbeddingsResponse struct {
@@ -44,15 +42,14 @@ type EmbeddingsResponse struct {
 	} `json:"data"`
 }
 
-// internal/openrouter/client.go
-// internal/openrouter/client.go
+// Делает embedding через OpenRouter (OpenAI совместимый API)
 func (c *Client) Embeddings(ctx context.Context, model string, inputs []string) ([][]float32, error) {
 	url := "http://localhost:11434/api/embed"
 
 	reqBody := map[string]any{
 		"model":    model,
-		"input":    inputs, // можно сразу пачкой
-		"truncate": true,   // важный флаг, чтобы не падать по контексту
+		"input":    inputs,
+		"truncate": true,
 	}
 	b, _ := json.Marshal(reqBody)
 
@@ -79,6 +76,8 @@ func (c *Client) Embeddings(ctx context.Context, model string, inputs []string) 
 	return out.Embeddings, nil
 }
 
+// ---------------- Chat ----------------
+
 type ChatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -97,7 +96,11 @@ type ChatResponse struct {
 }
 
 func (c *Client) Chat(ctx context.Context, model string, messages []ChatMessage, temperature float32) (string, error) {
-	body, _ := json.Marshal(ChatRequest{Model: model, Messages: messages, Temperature: temperature})
+	body, _ := json.Marshal(ChatRequest{
+		Model:       model,
+		Messages:    messages,
+		Temperature: temperature,
+	})
 	req, _ := http.NewRequestWithContext(ctx, "POST", baseURL+"/chat/completions", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.Key)
@@ -113,9 +116,12 @@ func (c *Client) Chat(ctx context.Context, model string, messages []ChatMessage,
 		return "", err
 	}
 	defer resp.Body.Close()
+
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("chat status %d", resp.StatusCode)
+		body, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("chat status %d: %s", resp.StatusCode, string(body))
 	}
+
 	var cr ChatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
 		return "", err

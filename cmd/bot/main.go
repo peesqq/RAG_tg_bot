@@ -58,7 +58,7 @@ func main() {
 			ans = "Ошибка обработки запроса. Проверьте логи сервера."
 		}
 		msg := telegram.NewMessage(update.Message.Chat.ID, ans)
-		msg.ParseMode = "Markdown"
+		msg.ParseMode = ""
 		if _, err := bot.Send(msg); err != nil {
 			log.Println("send error:", err)
 		}

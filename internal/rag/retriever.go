@@ -3,6 +3,7 @@ package rag
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 
 	"tg-rag-bot-openrouter/internal/openrouter"
@@ -19,26 +20,32 @@ func RetrieveAndAnswer(ctx context.Context, cl *openrouter.Client, chatModel, em
 	if err != nil {
 		return "", err
 	}
-	top := store.TopK(emb[0], k)
+	top := store.TopK(emb[0], k, question)
+
 	var ctxParts []string
 	for _, s := range top {
 		ctxParts = append(ctxParts, fmt.Sprintf("[source:%s]\n%s", s.Source, strings.TrimSpace(s.Text)))
 	}
 	contextBlock := strings.Join(ctxParts, "\n\n")
-	prompt := fmt.Sprintf(`Ты отвечаешь на вопросы о компании. Используй контекст ниже. 
-Если ответа нет в контексте, скажи кратко, что данных нет. Если данных который запрашивает пользователь нет, отвечай как обычное ии, отвечай пользователю как работник этой сферы.
+	prompt := fmt.Sprintf(`Ты консультант интернет-магазина.
+Используй приведённый каталог, чтобы отвечать на вопросы о товарах. 
+Если хотя бы одно слово из вопроса встречается в тексте каталога — считай, что товар есть и опиши его кратко: назначение, основные характеристики, цену и наличие. 
+Не выдумывай и не фантазируй — опирайся только на текст каталога.
+Если в каталоге вообще нет похожих слов, просто ответь, что нужного товара нет в наличии.
 
-Контекст:
+Каталог:
 %s
 
 Вопрос: %s
 
-Дай краткий точный ответ на русском.`,
-		contextBlock, question)
+Ответь коротко и вежливо, как сотрудник службы поддержки интернет-магазина.`, contextBlock, question)
 
 	msg := []openrouter.ChatMessage{
-		{Role: "system", Content: "Ты лаконичный корпоративный ассистент. Отвечай точно и по делу."},
+		{Role: "system", Content: "Ты лаконичный корпоративный ассистент. Отвечай точно и по делу, соблюдая приветсвенный этикет."},
 		{Role: "user", Content: prompt},
 	}
+
+	log.Printf("context length=%d\n", len(contextBlock))
+
 	return cl.Chat(ctx, chatModel, msg, temperature)
 }
