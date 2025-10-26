@@ -37,7 +37,7 @@ func Load() Config {
 		TelegramToken:  os.Getenv("TELEGRAM_BOT_TOKEN"),
 		OpenRouterKey:  os.Getenv("OPENROUTER_API_KEY"),
 		ChatModel:      getenvDefault("OPENROUTER_MODEL", "tngtech/deepseek-r1t2-chimera:free"),
-		EmbeddingModel: getenvDefault("EMBEDDING_MODEL", "openai/text-embedding-3-small"),
+		EmbeddingModel: os.Getenv("EMBEDDING_MODEL"),
 		HTTPReferer:    os.Getenv("HTTP_REFERER"),
 		XTitle:         getenvDefault("X_TITLE", "Telegram RAG Bot"),
 		MaxChunks:      maxChunks,
@@ -48,6 +48,9 @@ func Load() Config {
 	}
 	if cfg.OpenRouterKey == "" {
 		log.Println("warn: OPENROUTER_API_KEY is empty")
+	}
+	if cfg.EmbeddingModel == "" {
+		log.Println("warn: EMBEDING_MODEL is empty")
 	}
 	return cfg
 }

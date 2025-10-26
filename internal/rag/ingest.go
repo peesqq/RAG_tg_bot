@@ -1,195 +1,150 @@
 package rag
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/PuerkitoBio/goquery"
 	"tg-rag-bot-openrouter/internal/openrouter"
 )
 
-// naive chunking by runes
-func ChunkText(s string, limit int) []string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil
-	}
-	runes := []rune(s)
-	var out []string
-	for i := 0; i < len(runes); i += limit {
-		j := i + limit
-		if j > len(runes) {
-			j = len(runes)
+// ====== CONFIG ======
+const (
+	maxChunkLen = 600             // безопасный предел для Ollama (в символах)
+	batchSize   = 2               // маленькие батчи, чтобы не ронять Ollama
+	retryDelay  = 2 * time.Second // пауза между ретраями эмбеддинга
+)
+
+// ========================================
+// Умное деление текста на чанки по смыслу
+// ========================================
+func splitTextToChunks(text string) []string {
+	text = strings.ReplaceAll(text, "\t", " ")
+	text = strings.ReplaceAll(text, "  ", " ")
+	text = strings.ReplaceAll(text, "\n\n", "\n")
+
+	runes := []rune(text)
+	var chunks []string
+	for len(runes) > 0 {
+		if len(runes) <= maxChunkLen {
+			chunks = append(chunks, string(runes))
+			break
 		}
-		out = append(out, string(runes[i:j]))
+		cut := maxChunkLen
+		// стараемся резать на границе фраз
+		for cut < len(runes) && runes[cut] != '.' && runes[cut] != ',' && runes[cut] != '\n' && runes[cut] != ' ' {
+			cut++
+		}
+		chunks = append(chunks, strings.TrimSpace(string(runes[:cut])))
+		runes = runes[cut:]
 	}
-	return out
+	return chunks
 }
 
-func sha(s string) string {
+// быстрый хэш для ID чанка
+func hashText(s string) string {
 	h := sha1.Sum([]byte(s))
-	return fmt.Sprintf("%x", h[:])
+	return hex.EncodeToString(h[:8])
 }
 
-func textFromURL(ctx context.Context, url string) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
+// ========================================
+// Основная функция инжеста
+// ========================================
+func IngestReader(ctx context.Context, cl *openrouter.Client, model string, r io.Reader, source string, store *Store) error {
+	// прогрев Ollama (чтобы не словить EOF на первом батче)
+	cl.WarmupOllama(ctx, model)
+	time.Sleep(2 * time.Second)
+
+	sc := bufio.NewScanner(r)
+	var sb strings.Builder
+	for sc.Scan() {
+		sb.WriteString(sc.Text())
+		sb.WriteByte('\n')
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("http %d", resp.StatusCode)
+	if err := sc.Err(); err != nil {
+		return err
 	}
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
-	if err != nil {
-		return "", err
-	}
+	text := sb.String()
+	chunks := splitTextToChunks(text)
+	fmt.Printf("🔹 Разделено на %d чанков\n", len(chunks))
 
-	// убираем мусор
-	doc.Find("script,noscript,style,iframe,svg").Each(func(_ int, s *goquery.Selection) { s.Remove() })
-
-	text := strings.TrimSpace(doc.Find("body").Text())
-	return text, nil
-}
-
-// IngestURL fetches one page, chunks, embeds and stores
-//func IngestURL(ctx context.Context, cl *openrouter.Client, embModel, url string, store *Store) error {
-//	text, err := textFromURL(ctx, url)
-//	if err != nil {
-//		return err
-//	}
-//	chunks := ChunkText(compactSpaces(text), 300)
-//	if len(chunks) == 0 {
-//		return fmt.Errorf("no text at %s", url)
-//	}
-//	embs, err := cl.Embeddings(ctx, embModel, chunks)
-//	if err != nil {
-//		return err
-//	}
-//	cs := make([]Chunk, 0, len(chunks))
-//	for i, ch := range chunks {
-//		cs = append(cs, Chunk{ID: sha(url) + fmt.Sprintf("-%d", i), Source: url, Text: ch, Vector: embs[i]})
-//	}
-//	store.Add(cs...)
-//	return store.Save()
-//}
-
-func IngestURL(ctx context.Context, cl *openrouter.Client, embModel, startURL string, store *Store) error {
-	visited := map[string]bool{}
-	queue := []string{startURL}
-
-	for len(queue) > 0 {
-		url := queue[0]
-		queue = queue[1:]
-		if visited[url] {
-			continue
+	for i := 0; i < len(chunks); i += batchSize {
+		end := i + batchSize
+		if end > len(chunks) {
+			end = len(chunks)
 		}
-		visited[url] = true
+		batch := chunks[i:end]
 
-		text, links, err := extractTextAndLinks(ctx, url)
+		// прогрев перед батчем (в реале можно убрать если стабильно)
+		cl.WarmupOllama(ctx, model)
+		time.Sleep(1 * time.Second)
+
+		vecs, err := embedBatchWithRetry(ctx, cl, model, batch)
 		if err != nil {
-			log.Println("skip:", url, err)
-			continue
+			return err
 		}
 
-		chunks := ChunkText(compactSpaces(text), 400)
-		if len(chunks) == 0 {
-			continue
-		}
-
-		embs, err := cl.Embeddings(ctx, embModel, chunks)
-		if err != nil {
-			log.Println("embedding failed for", url, err)
-			continue
-		}
-		cs := make([]Chunk, 0, len(chunks))
-		for i, ch := range chunks {
-			cs = append(cs, Chunk{
-				ID:     sha(url) + fmt.Sprintf("-%d", i),
-				Source: url,
-				Text:   ch,
-				Vector: embs[i],
+		for j, vec := range vecs {
+			store.Add(Chunk{
+				ID:     fmt.Sprintf("%s-%d", hashText(batch[j]), i+j),
+				Source: source,
+				Text:   batch[j],
+				Vector: vec,
 			})
 		}
-		store.Add(cs...)
-		store.Save()
 
-		// Добавляем внутренние ссылки
-		for _, l := range links {
-			if strings.HasPrefix(l, startURL) && !visited[l] {
-				queue = append(queue, l)
-			}
-		}
+		// микропаузa между батчами чтобы не перегреть ollama
+		time.Sleep(400 * time.Millisecond)
 	}
-	return nil
-}
 
-// вспомогательная функция
-func extractTextAndLinks(ctx context.Context, url string) (string, []string, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return "", nil, fmt.Errorf("http %d", resp.StatusCode)
-	}
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
-	if err != nil {
-		return "", nil, err
-	}
-	doc.Find("script,style,noscript,iframe").Remove()
-	text := doc.Find("body").Text()
-	var links []string
-	doc.Find("a[href]").Each(func(_ int, s *goquery.Selection) {
-		href, _ := s.Attr("href")
-		if strings.HasPrefix(href, "http") {
-			links = append(links, href)
-		}
-	})
-	return text, links, nil
-}
-
-func IngestReader(ctx context.Context, cl *openrouter.Client, embModel string, r io.Reader, source string, store *Store) error {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	chunks := ChunkText(compactSpaces(string(b)), 300)
-	if len(chunks) == 0 {
-		return fmt.Errorf("no text in %s", source)
-	}
-	embs, err := cl.Embeddings(ctx, embModel, chunks)
-	if err != nil {
-		return err
-	}
-	cs := make([]Chunk, 0, len(chunks))
-	for i, ch := range chunks {
-		cs = append(cs, Chunk{ID: sha(source) + fmt.Sprintf("-%d", i), Source: source, Text: ch, Vector: embs[i]})
-	}
-	store.Add(cs...)
 	return store.Save()
 }
 
-func compactSpaces(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	for strings.Contains(s, "  ") {
-		s = strings.ReplaceAll(s, "  ", " ")
+// ========================================
+// Ретраи и батч-обработка эмбеддингов
+// ========================================
+func embedBatchWithRetry(ctx context.Context, cl *openrouter.Client, model string, batch []string) ([][]float32, error) {
+	for attempt := 1; attempt <= 3; attempt++ {
+		fmt.Printf("→ embedding batch (size=%d) attempt=%d\n", len(batch), attempt)
+
+		vecs, err := cl.Embeddings(ctx, model, batch)
+		if err == nil {
+			fmt.Printf("✔ embedding ok attempt=%d\n", attempt)
+			return vecs, nil
+		}
+
+		fmt.Printf("⚠️ Ошибка эмбеддинга (попытка %d): %v\n", attempt, err)
+		time.Sleep(retryDelay)
 	}
-	return strings.TrimSpace(s)
+	return nil, fmt.Errorf("embedding failed after 3 retries")
 }
 
-// --- Simple timeout helper
+// ========================================
+// Одностраничный ingest URL
+// ========================================
+func IngestURL(ctx context.Context, cl *openrouter.Client, model, url string, store *Store, depth int) error {
+	fmt.Println("start single-page ingest:", url)
+	resp, err := http.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("bad status: %d", resp.StatusCode)
+	}
+	return IngestReader(ctx, cl, model, resp.Body, url, store)
+}
+
+// ========================================
+// Таймаут контекста
+// ========================================
 func Ctx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), 60*time.Second)
+	return context.WithTimeout(context.Background(), 180*time.Second)
 }

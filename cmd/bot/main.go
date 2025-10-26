@@ -1,14 +1,29 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
+	"strconv"
+	"strings"
 
 	telegram "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
 	"tg-rag-bot-openrouter/internal/config"
+	"tg-rag-bot-openrouter/internal/db"
 	"tg-rag-bot-openrouter/internal/openrouter"
 	"tg-rag-bot-openrouter/internal/rag"
+)
+
+type User struct {
+	ID                 int64
+	Username           string
+	IsTalkingWithHuman bool
+}
+
+var (
+	users       = make(map[int64]*User)
+	activeReply int64
 )
 
 func main() {
@@ -19,6 +34,15 @@ func main() {
 	if cfg.OpenRouterKey == "" {
 		log.Fatal("OPENROUTER_API_KEY пуст")
 	}
+
+	// инициализация БД
+	db.Init()
+
+	adminID, _ := strconv.ParseInt(os.Getenv("ADMIN_CHAT_ID"), 10, 64)
+	if adminID == 0 {
+		log.Println("⚠️ ADMIN_CHAT_ID не задан — уведомления администратору работать не будут")
+	}
+
 	bot, err := telegram.NewBotAPI(cfg.TelegramToken)
 	if err != nil {
 		log.Fatal(err)
@@ -34,34 +58,209 @@ func main() {
 	cl := openrouter.New(cfg.OpenRouterKey, cfg.HTTPReferer, cfg.XTitle)
 
 	for update := range updates {
-		if update.Message == nil {
-			continue
-		}
-		if update.Message.IsCommand() {
-			switch update.Message.Command() {
-			case "start":
-				reply := "Задайте вопрос о компании." //todo написать что за бот такое что бы пользователю было понятно что это такое
-				msg := telegram.NewMessage(update.Message.Chat.ID, reply)
-				bot.Send(msg)
-			default:
-				msg := telegram.NewMessage(update.Message.Chat.ID, "Неизвестная команда.")
-				bot.Send(msg)
+		// --- Inline callback ---
+		if update.CallbackQuery != nil {
+			data := update.CallbackQuery.Data
+
+			switch {
+			case strings.HasPrefix(data, "reply_"):
+				idStr := strings.TrimPrefix(data, "reply_")
+				targetID, _ := strconv.ParseInt(idStr, 10, 64)
+				activeReply = targetID
+				bot.Send(telegram.NewMessage(adminID,
+					fmt.Sprintf("💬 Режим ответа активирован для пользователя %d. Просто напишите сообщение ему.", targetID)))
+
+			case strings.HasPrefix(data, "history_"):
+				idStr := strings.TrimPrefix(data, "history_")
+				targetID, _ := strconv.ParseInt(idStr, 10, 64)
+				msgs := db.GetHistory(targetID, 20)
+				if len(msgs) == 0 {
+					bot.Send(telegram.NewMessage(adminID, "История пуста."))
+					continue
+				}
+				var b strings.Builder
+				for _, m := range msgs {
+					b.WriteString(fmt.Sprintf("[%s]: %s\n", m.Role, m.Content))
+				}
+				bot.Send(telegram.NewMessage(adminID, "📜 История диалога:\n"+b.String()))
+
+			case strings.HasPrefix(data, "close_"):
+				idStr := strings.TrimPrefix(data, "close_")
+				targetID, _ := strconv.ParseInt(idStr, 10, 64)
+
+				u := users[targetID]
+				if u == nil {
+					bot.Send(telegram.NewMessage(adminID, "Пользователь не найден."))
+					continue
+				}
+
+				if activeReply == targetID {
+					activeReply = 0
+				}
+
+				u.IsTalkingWithHuman = false
+
+				bot.Send(telegram.NewMessage(
+					adminID,
+					fmt.Sprintf("❌ Диалог с пользователем %d закрыт.", targetID),
+				))
+				bot.Send(telegram.NewMessage(
+					targetID,
+					"✅ Диалог с оператором завершён. Вы снова можете писать боту.",
+				))
 			}
 			continue
 		}
-		q := update.Message.Text
+
+		if update.Message == nil {
+			continue
+		}
+
+		chatID := update.Message.Chat.ID
+		text := update.Message.Text
+
+		user := users[chatID]
+		if user == nil {
+			user = &User{
+				ID:       chatID,
+				Username: update.Message.From.UserName,
+			}
+			users[chatID] = user
+		}
+
+		// --- Режим ответа оператора ---
+		if chatID == adminID && activeReply != 0 {
+			if text == "/close" {
+				bot.Send(telegram.NewMessage(adminID, "✅ Режим ответа закрыт."))
+				activeReply = 0
+				continue
+			}
+			bot.Send(telegram.NewMessage(activeReply, "🟢 Оператор: "+text))
+			db.SaveMessage(activeReply, "assistant", "Оператор: "+text)
+			continue
+		}
+
+		// --- Команды ---
+		if update.Message.IsCommand() {
+			switch update.Message.Command() {
+			case "start":
+				reply := "Здравствуйте! Я — бот магазина настольных игр. Чем могу помочь?"
+				msg := telegram.NewMessage(chatID, reply)
+
+				if chatID == adminID {
+					adminKeyboard := telegram.NewReplyKeyboard(
+						telegram.NewKeyboardButtonRow(
+							telegram.NewKeyboardButton("📋 Команды администратора"),
+						),
+					)
+					msg.ReplyMarkup = adminKeyboard
+				} else {
+					userKeyboard := telegram.NewReplyKeyboard(
+						telegram.NewKeyboardButtonRow(
+							telegram.NewKeyboardButton("💬 Связаться с оператором"),
+						),
+					)
+					msg.ReplyMarkup = userKeyboard
+				}
+				bot.Send(msg)
+
+			case "admin":
+				if chatID != adminID {
+					bot.Send(telegram.NewMessage(chatID, "Доступ запрещён."))
+					continue
+				}
+
+				totalUsers := db.CountUniqueUsers()
+				totalMsgs := db.CountMessages()
+				avgLen := db.AvgDialogLength()
+
+				stats := fmt.Sprintf("📊 Метрики:\n"+
+					"Уникальных пользователей: %d\n"+
+					"Всего сообщений: %d\n"+
+					"Средняя длина диалога: %.1f сообщений",
+					totalUsers, totalMsgs, avgLen)
+
+				bot.Send(telegram.NewMessage(adminID, stats))
+			}
+			continue
+		}
+
+		// --- Кнопка админа ---
+		if chatID == adminID && text == "📋 Команды администратора" {
+			msg := `🛠 Команды:
+/admin — Показать метрики
+/close — Завершить ответ пользователю`
+			bot.Send(telegram.NewMessage(adminID, msg))
+			continue
+		}
+
+		// --- Запрос к оператору ---
+		if text == "💬 Связаться с оператором" {
+			user.IsTalkingWithHuman = true
+			if adminID != 0 {
+				alert := fmt.Sprintf("🟠 Пользователь @%s (%d) хочет связаться с оператором.",
+					update.Message.From.UserName, chatID)
+				btns := telegram.NewInlineKeyboardMarkup(
+					telegram.NewInlineKeyboardRow(
+						telegram.NewInlineKeyboardButtonData("💬 Ответить пользователю", fmt.Sprintf("reply_%d", chatID)),
+					),
+					telegram.NewInlineKeyboardRow(
+						telegram.NewInlineKeyboardButtonData("📜 История диалога", fmt.Sprintf("history_%d", chatID)),
+						telegram.NewInlineKeyboardButtonData("❌ Закрыть диалог", fmt.Sprintf("close_%d", chatID)),
+					),
+				)
+				msg := telegram.NewMessage(adminID, alert)
+				msg.ReplyMarkup = btns
+				bot.Send(msg)
+			}
+			bot.Send(telegram.NewMessage(chatID, "Ваш запрос отправлен оператору. Ожидайте ответа."))
+			continue
+		}
+
+		// --- Пользователь с оператором ---
+		if user.IsTalkingWithHuman {
+			if adminID != 0 {
+				bot.Send(telegram.NewMessage(adminID,
+					fmt.Sprintf("📩 Сообщение от пользователя %d:\n%s", chatID, text)))
+			}
+			db.SaveMessage(chatID, "user", text)
+			continue
+		}
+
+		// --- Обычный диалог с ботом ---
 		ctx, cancel := rag.Ctx()
-		ans, err := rag.RetrieveAndAnswer(ctx, cl, cfg.ChatModel, cfg.EmbeddingModel, store, q, cfg.MaxChunks, cfg.Temperature)
+
+		// берем историю из базы
+		var history []openrouter.ChatMessage
+		for _, m := range db.GetHistory(chatID, 5) {
+			history = append(history, openrouter.ChatMessage{
+				Role:    m.Role,
+				Content: m.Content,
+			})
+		}
+
+		ans, err := rag.RetrieveAndAnswer(ctx, cl, cfg.ChatModel, cfg.EmbeddingModel, store, history, text, cfg.MaxChunks, cfg.Temperature)
 		cancel()
+
 		if err != nil {
 			log.Println("error:", err)
 			ans = "Ошибка обработки запроса. Проверьте логи сервера."
 		}
-		msg := telegram.NewMessage(update.Message.Chat.ID, ans)
-		msg.ParseMode = "Markdown"
-		if _, err := bot.Send(msg); err != nil {
-			log.Println("send error:", err)
+
+		// сохраняем переписку в базу
+		db.SaveMessage(chatID, "user", text)
+		db.SaveMessage(chatID, "assistant", ans)
+
+		userKeyboard := telegram.NewReplyKeyboard(
+			telegram.NewKeyboardButtonRow(
+				telegram.NewKeyboardButton("💬 Связаться с оператором"),
+			),
+		)
+
+		msg := telegram.NewMessage(chatID, ans)
+		if chatID != adminID {
+			msg.ReplyMarkup = userKeyboard
 		}
+		bot.Send(msg)
 	}
-	_ = os.Stderr.Sync()
 }
