@@ -25,7 +25,7 @@ func New(key, ref, title string) *Client {
 		Key:     key,
 		HTTPRef: ref,
 		XTitle:  title,
-		HTTP:    &http.Client{Timeout: 60 * time.Second},
+		HTTP:    &http.Client{Timeout: 300 * time.Second},
 	}
 }
 
